@@ -30,4 +30,4 @@
 症状：点进某个会话再回搜索页，查询词丢、结果没了，得重新检索一轮，很慢。
 
 修法（`client.js`）：模块级 `searchCache`（Map，TTL 5 分钟，最多 8 条，键 = 关键词 + perSession / tools / subagent / archived 四项开关）+ `lastSearchQuery`。面板挂载时用 `boot` 从缓存还原 `query/items/hits/counts/expanded/prefixNote`；`run` 先查缓存，命中直接还原不请求；成功后写缓存；空查询清掉 `lastSearchQuery`。
-测试：`node devtests/t_cache.cjs`（28 PASS，含 TTL 过期与开关变化两个反例）。
+测试：`node devtests/t_cache.cjs`（27 PASS，含 TTL 过期与开关变化两个反例）。
