@@ -86,6 +86,18 @@ dsh plugin --profile <profile> add /absolute/path/to/dsh-session-search
 
 按 `Enter` / `Shift+Enter` 或 ↑ ↓，行为与按钮完全一致。
 
+### 回搜索页不重新检索（0.1.5）
+
+搜索面板是 `main` 插槽里的一个组件，点进某个会话时会被卸载，组件内的查询词和结果随之丢失；回来只能重敲一遍、再走一次网关检索 + 逐条命中路由，很慢。
+
+现在用模块级短时缓存（`searchCache`，TTL 5 分钟，最多 8 条，键 = 关键词 + `perSession` / 含工具输出 / 含子会话 / 含归档 四项开关）：
+
+- 点进会话再回搜索页：输入框和结果直接还原，0 次网络请求；等过 200ms 去抖也不会重新搜索。
+- 在搜索页里换回一个刚才搜过的词：同样命中缓存，即时出结果。
+- 改任一开关（每会话条数 / 含工具输出 / 含子会话 / 含归档）→ 缓存键不同，重新检索，不会误用旧结果。
+- 清空输入框会清掉"上次查询"，再回来是空白的搜索页（不会自动塞回旧词）。
+- 超过 TTL：还原查询词但不显示旧结果，自动重新检索一次。
+
 ## 实现
 
 - `client.js`：手写的 module-loader 产物（`window.__ModuleLoader__.load({...})`），注册四个插槽 —— `main`（面板）、`sidebar.panellist`（入口）、`conversation.session.header.utilities`（放大镜）、`shell.overlay`（查找条与高亮层）。

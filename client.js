@@ -935,24 +935,58 @@ window.__ModuleLoader__.load({
       } catch (_) { return String(ms); }
     }
 
+    // 全局搜索结果的短时缓存：点进某个会话再回搜索页时，搜索面板会被重新挂载，
+    // 组件内的 useState 全部丢失。把"上次查询 + 结果"留在模块级，进页面直接还原，
+    // 不用重新走一遍网关检索和逐条命中路由。TTL 内的同一关键词直接命中缓存。
+    const SEARCH_CACHE_TTL = 5 * 60 * 1000;
+    const SEARCH_CACHE_MAX = 8;
+    const searchCache = new Map(); // key → { at, query, items, hits, counts, hasMore, expanded, prefixNote }
+    let lastSearchQuery = '';
+    const searchCacheKey = (q, perSession, includeTools, includeSubagent, includeArchived) => [
+      q.trim(), String(perSession), includeTools ? '1' : '0', includeSubagent ? '1' : '0', includeArchived ? '1' : '0',
+    ].join('\u0000');
+    const readSearchCache = (key) => {
+      const hit = searchCache.get(key);
+      if (!hit) return null;
+      if (Date.now() - hit.at > SEARCH_CACHE_TTL) { searchCache.delete(key); return null; }
+      return hit;
+    };
+    const writeSearchCache = (key, entry) => {
+      searchCache.delete(key);
+      searchCache.set(key, entry);
+      while (searchCache.size > SEARCH_CACHE_MAX) searchCache.delete(searchCache.keys().next().value);
+    };
+
     function SearchPanel(props) {
       const { search, listSnapshot, currentSessionId, sessionTitle, sessionTime, openSession, close, revealHit, t } = props;
-      const [query, setQuery] = useState('');
-      const [items, setItems] = useState([]);
+      // 进搜索页时若有上次的短时缓存，直接还原输入框和结果，不再重新检索一轮。
+      const boot = (() => {
+        const perSession = Math.min(Math.max(Number(readPref('perSession', 3)) || 3, 1), 12);
+        const includeTools = readPref('tools', '0') === '1';
+        const includeSubagent = readPref('subagent', '0') === '1';
+        const includeArchived = readPref('archived', '0') === '1';
+        const query = lastSearchQuery;
+        const cached = query
+          ? readSearchCache(searchCacheKey(query, perSession, includeTools, includeSubagent, includeArchived))
+          : null;
+        return { perSession, includeTools, includeSubagent, includeArchived, query, cached };
+      })();
+      const [query, setQuery] = useState(boot.query);
+      const [items, setItems] = useState(() => (boot.cached ? boot.cached.items : []));
       const [loading, setLoading] = useState(false);
       const [error, setError] = useState('');
-      const [hasMore, setHasMore] = useState(false);
+      const [hasMore, setHasMore] = useState(() => !!(boot.cached && boot.cached.hasMore));
       // sessionId → 该会话全部命中（逐条，来自 host 路由）
-      const [hits, setHits] = useState({});
-      const [counts, setCounts] = useState({});
-      const [expanded, setExpanded] = useState({});
-      const [perSession, setPerSession] = useState(() => Number(readPref('perSession', 3)) || 3);
-      const [includeTools, setIncludeTools] = useState(() => readPref('tools', '0') === '1');
+      const [hits, setHits] = useState(() => (boot.cached ? boot.cached.hits : {}));
+      const [counts, setCounts] = useState(() => (boot.cached ? boot.cached.counts : {}));
+      const [expanded, setExpanded] = useState(() => (boot.cached ? (boot.cached.expanded || {}) : {}));
+      const [perSession, setPerSession] = useState(boot.perSession);
+      const [includeTools, setIncludeTools] = useState(boot.includeTools);
       // 子会话（subagent）与归档会话默认不出现在结果里：全局范围下它们占了索引的很大一块噪音。
-      const [includeSubagent, setIncludeSubagent] = useState(() => readPref('subagent', '0') === '1');
-      const [includeArchived, setIncludeArchived] = useState(() => readPref('archived', '0') === '1');
+      const [includeSubagent, setIncludeSubagent] = useState(boot.includeSubagent);
+      const [includeArchived, setIncludeArchived] = useState(boot.includeArchived);
       // 整词没命中、退回前缀匹配时给一行提示，免得用户以为搜的是子串。
-      const [prefixNote, setPrefixNote] = useState(false);
+      const [prefixNote, setPrefixNote] = useState(() => !!(boot.cached && boot.cached.prefixNote));
       // 搜索说明默认展开，收起状态记在偏好里。
       const [helpOpen, setHelpOpen] = useState(() => readPref('help', '1') === '1');
       const toggleHelp = () => {
@@ -998,9 +1032,25 @@ window.__ModuleLoader__.load({
       const run = useCallback(async (q, signal) => {
         const trimmed = q.trim();
         if (!trimmed) {
+          lastSearchQuery = '';
           setItems([]); setError(''); setLoading(false); setHasMore(false);
           setHits({}); setCounts({}); setExpanded({});
           setPrefixNote(false);
+          return;
+        }
+        lastSearchQuery = trimmed;
+        const cacheKey = searchCacheKey(trimmed, perSession, includeTools, includeSubagent, includeArchived);
+        // 短时缓存命中：同一关键词 + 同一组开关在 TTL 内不重新请求，直接还原结果。
+        const cached = readSearchCache(cacheKey);
+        if (cached) {
+          setError('');
+          setLoading(false);
+          setItems(cached.items);
+          setHasMore(!!cached.hasMore);
+          setExpanded(cached.expanded || {});
+          setHits(cached.hits || {});
+          setCounts(cached.counts || {});
+          setPrefixNote(!!cached.prefixNote);
           return;
         }
         setLoading(true); setError('');
@@ -1057,15 +1107,26 @@ window.__ModuleLoader__.load({
           setItems(merged);
           setHasMore(!!res.value.hasMore);
           setExpanded({});
+          const cacheEntry = {
+            at: Date.now(),
+            query: trimmed,
+            items: merged,
+            hasMore: !!res.value.hasMore,
+            prefixNote: mode === 'prefix',
+            expanded: {},
+            hits: {},
+            counts: {},
+          };
           // 官方网关每场只给一条最佳命中，逐条命中要靠同源路由补齐。
           const wanted = merged.slice(0, 40).map((it) => it.sessionId);
           if (wanted.length === 0 || !hitRouteAvailable) {
             setHits({}); setCounts({});
+            writeSearchCache(cacheKey, cacheEntry);
             return;
           }
           const data = await fetchSessionHits(trimmed, wanted, perSession, includeTools, signal);
           if (signal.aborted) return;
-          if (data === null) { setHits({}); setCounts({}); return; }
+          if (data === null) { setHits({}); setCounts({}); writeSearchCache(cacheKey, cacheEntry); return; }
           const grouped = {};
           for (const hit of data.hits || []) {
             (grouped[hit.sessionId] || (grouped[hit.sessionId] = [])).push(hit);
@@ -1073,6 +1134,9 @@ window.__ModuleLoader__.load({
           for (const list of Object.values(grouped)) list.sort((a, b) => a.seq - b.seq);
           setHits(grouped);
           setCounts(data.counts || {});
+          cacheEntry.hits = grouped;
+          cacheEntry.counts = data.counts || {};
+          writeSearchCache(cacheKey, cacheEntry);
         } catch (e) {
           if (signal.aborted) return;
           setError(t('error', { message: (e && e.message) || '' }));
